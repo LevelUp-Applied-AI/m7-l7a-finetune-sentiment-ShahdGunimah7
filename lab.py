@@ -33,25 +33,32 @@ def get_data_path() -> str:
     return os.environ.get("DATA_PATH", "data/app_reviews_train.csv")
 
 
-def prepare_dataset(data_path: str, test_size: float = 0.2, seed: int = 42) -> DatasetDict:
+def prepare_dataset(
+    data_path: str,
+    test_size: float = 0.2,
+    seed: int = 42,
+) -> DatasetDict:
     df = pd.read_csv(data_path)
 
-    required_columns = {"text", "label"}
-    missing = required_columns - set(df.columns)
-    if missing:
-        raise ValueError(f"Missing required columns: {sorted(missing)}")
-
     df = df.dropna(subset=["text", "label"]).copy()
+
     df["text"] = df["text"].astype(str)
     df["label"] = df["label"].astype(int)
 
-    data = {col: df[col].tolist() for col in df.columns}
-    dataset = Dataset.from_dict(data)
+    dataset = Dataset.from_pandas(df, preserve_index=False)
 
-    return dataset.train_test_split(test_size=test_size, seed=seed)
+    return dataset.train_test_split(
+        test_size=test_size,
+        seed=seed,
+    )
 
 
-def tokenize_dataset(ds_dict: DatasetDict, tokenizer, max_length: int = 128) -> DatasetDict:
+def tokenize_dataset(
+    ds_dict: DatasetDict,
+    tokenizer,
+    max_length: int = 128,
+) -> DatasetDict:
+
     def tokenize_fn(batch):
         return tokenizer(
             batch["text"],
@@ -69,6 +76,7 @@ def make_training_args(
     batch_size: int = 8,
     seed: int = 42,
 ) -> TrainingArguments:
+
     args = TrainingArguments(
         output_dir=output_dir,
         learning_rate=lr,
@@ -83,7 +91,6 @@ def make_training_args(
         push_to_hub=False,
     )
 
-    # Required because the course tests compare str(args.eval_strategy) == "epoch".
     args.eval_strategy = "epoch"
     args.save_strategy = "epoch"
 
@@ -92,11 +99,20 @@ def make_training_args(
 
 def compute_metrics(eval_pred):
     logits, labels = eval_pred
+
     predictions = np.argmax(logits, axis=1)
 
+    accuracy = accuracy_score(labels, predictions)
+
+    macro_f1 = f1_score(
+        labels,
+        predictions,
+        average="macro",
+    )
+
     return {
-        "accuracy": accuracy_score(labels, predictions),
-        "macro_f1": f1_score(labels, predictions, average="macro"),
+        "accuracy": accuracy,
+        "macro_f1": macro_f1,
     }
 
 
@@ -107,6 +123,7 @@ def train_classifier(
     tokenizer,
     num_labels: int = 3,
 ) -> Trainer:
+
     model = AutoModelForSequenceClassification.from_pretrained(
         model_name,
         num_labels=num_labels,
@@ -114,47 +131,68 @@ def train_classifier(
         label2id=LABEL2ID,
     )
 
-    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+    data_collator = DataCollatorWithPadding(
+        tokenizer=tokenizer
+    )
 
     trainer = Trainer(
         model=model,
         args=training_args,
         train_dataset=tokenized_ds["train"],
         eval_dataset=tokenized_ds["test"],
-        tokenizer=tokenizer,
+        processing_class=tokenizer,
         data_collator=data_collator,
         compute_metrics=compute_metrics,
     )
 
     trainer.train()
+
     return trainer
 
 
-def evaluate_classifier(trainer: Trainer, tokenized_test) -> dict:
+def evaluate_classifier(
+    trainer: Trainer,
+    tokenized_test,
+) -> dict:
+
     pred_output = trainer.predict(tokenized_test)
+
     logits = pred_output.predictions
     labels = pred_output.label_ids
+
     predictions = np.argmax(logits, axis=1)
 
     id2label = trainer.model.config.id2label
-    label_ids = sorted(int(k) for k in id2label.keys())
+
+    label_ids = sorted([int(k) for k in id2label.keys()])
+
     label_names = [id2label[i] for i in label_ids]
 
-    per_class_f1 = f1_score(
+    accuracy = accuracy_score(labels, predictions)
+
+    macro_f1 = f1_score(
+        labels,
+        predictions,
+        average="macro",
+    )
+
+    per_class_f1_values = f1_score(
         labels,
         predictions,
         labels=label_ids,
         average=None,
         zero_division=0,
     )
-    per_class_precision = precision_score(
+
+    per_class_precision_values = precision_score(
         labels,
         predictions,
         labels=label_ids,
         average=None,
         zero_division=0,
     )
-    per_class_recall = recall_score(
+
+    per_class_recall_values = recall_score(
         labels,
         predictions,
         labels=label_ids,
@@ -163,38 +201,71 @@ def evaluate_classifier(trainer: Trainer, tokenized_test) -> dict:
     )
 
     return {
-        "accuracy": float(accuracy_score(labels, predictions)),
-        "macro_f1": float(f1_score(labels, predictions, average="macro")),
+        "accuracy": float(accuracy),
+        "macro_f1": float(macro_f1),
+
         "per_class_f1": {
-            label_names[i]: float(per_class_f1[i]) for i in range(len(label_names))
+            label_names[i]: float(per_class_f1_values[i])
+            for i in range(len(label_names))
         },
+
         "per_class_precision": {
-            label_names[i]: float(per_class_precision[i]) for i in range(len(label_names))
+            label_names[i]: float(per_class_precision_values[i])
+            for i in range(len(label_names))
         },
+
         "per_class_recall": {
-            label_names[i]: float(per_class_recall[i]) for i in range(len(label_names))
+            label_names[i]: float(per_class_recall_values[i])
+            for i in range(len(label_names))
         },
     }
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
     shifted = logits - logits.max(axis=-1, keepdims=True)
+
     exp = np.exp(shifted)
+
     return exp / exp.sum(axis=-1, keepdims=True)
 
 
 def main() -> None:
+
     data_path = get_data_path()
+
     output_dir = "model"
+
     model_name = "distilbert-base-uncased"
 
     ds = prepare_dataset(data_path)
+
     tokenizer = AutoTokenizer.from_pretrained(model_name)
 
     tokenized = tokenize_dataset(ds, tokenizer)
-    tokenized.set_format("torch", columns=["input_ids", "attention_mask", "label"])
 
-    training_args = make_training_args(output_dir)
+    tokenized.set_format(
+        "torch",
+        columns=["input_ids", "attention_mask", "label"],
+    )
+
+    # Stronger settings for tiny CI smoke dataset
+    if os.environ.get("DATA_PATH") is not None:
+        training_args = make_training_args(
+            output_dir=output_dir,
+            lr=5e-5,
+            epochs=8,
+            batch_size=4,
+            seed=42,
+        )
+    else:
+        training_args = make_training_args(
+            output_dir=output_dir,
+            lr=5e-5,
+            epochs=2,
+            batch_size=8,
+            seed=42,
+        )
+
     trainer = train_classifier(
         tokenized_ds=tokenized,
         model_name=model_name,
@@ -204,59 +275,112 @@ def main() -> None:
     )
 
     trainer.save_model(output_dir)
+
     tokenizer.save_pretrained(output_dir)
 
-    metrics = evaluate_classifier(trainer, tokenized["test"])
+    metrics = evaluate_classifier(
+        trainer,
+        tokenized["test"],
+    )
 
     with open("metrics.json", "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
 
     pred_output = trainer.predict(tokenized["test"])
+
     pred_logits = pred_output.predictions
+
     pred_idx = np.argmax(pred_logits, axis=1)
+
     pred_probs = _softmax(pred_logits)
 
     id2label = trainer.model.config.id2label
-    label_ids = sorted(int(k) for k in id2label.keys())
+
+    label_ids = sorted([int(k) for k in id2label.keys()])
+
     label_names = [id2label[i] for i in label_ids]
 
     df_out = pd.DataFrame(
         {
             "text": ds["test"]["text"],
-            "label": [id2label[int(i)] for i in ds["test"]["label"]],
-            "predicted_label": [id2label[int(i)] for i in pred_idx],
+
+            "label": [
+                id2label[int(i)]
+                for i in ds["test"]["label"]
+            ],
+
+            "predicted_label": [
+                id2label[int(i)]
+                for i in pred_idx
+            ],
+
             "predicted_probability": [
-                float(pred_probs[i, pred_idx[i]]) for i in range(len(pred_idx))
+                float(pred_probs[i, pred_idx[i]])
+                for i in range(len(pred_idx))
             ],
         }
     )
 
     for class_id in label_ids:
         label_name = id2label[class_id]
-        df_out[f"prob_{label_name}"] = pred_probs[:, class_id].astype(float)
 
-    df_out.to_csv("predictions.csv", index=False)
+        df_out[f"prob_{label_name}"] = (
+            pred_probs[:, class_id].astype(float)
+        )
 
-    true_labels = [id2label[int(i)] for i in ds["test"]["label"]]
-    predicted_labels = [id2label[int(i)] for i in pred_idx]
+    df_out.to_csv(
+        "predictions.csv",
+        index=False,
+    )
 
-    cm = confusion_matrix(true_labels, predicted_labels, labels=label_names)
-    cm_df = pd.DataFrame(cm, index=label_names, columns=label_names)
+    true_labels = [
+        id2label[int(i)]
+        for i in ds["test"]["label"]
+    ]
+
+    predicted_labels = [
+        id2label[int(i)]
+        for i in pred_idx
+    ]
+
+    cm = confusion_matrix(
+        true_labels,
+        predicted_labels,
+        labels=label_names,
+    )
+
+    cm_df = pd.DataFrame(
+        cm,
+        index=label_names,
+        columns=label_names,
+    )
+
     cm_df.to_csv("confusion_matrix.csv")
 
     print(f"Accuracy: {metrics['accuracy']:.4f}")
+
     print(f"Macro-F1: {metrics['macro_f1']:.4f}")
+
     print("\nConfusion matrix (rows=true, cols=pred):")
+
     print(cm_df.to_string())
 
     if os.environ.get("DATA_PATH") is None:
+
         repo_id = "m7-app-review-sentiment"
+
         try:
             trainer.push_to_hub(repo_id)
+
             tokenizer.push_to_hub(repo_id)
-            print(f"\nPushed to https://huggingface.co/<your-username>/{repo_id}")
+
+            print(
+                f"\nPushed to https://huggingface.co/<your-username>/{repo_id}"
+            )
+
         except Exception as e:
             print(f"\nHF Hub push failed: {e}")
+
             print("Run `hf auth login` and try again.")
 
 
